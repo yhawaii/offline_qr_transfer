@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="X-UA-Compatible" content="ie=edge" />
+    <script src="https://cdn.tailwindcss.com"></script>
+	<script>
+		var _hmt = _hmt || [];
+		(function() {
+		  var hm = document.createElement("script");
+		  hm.src = "https://hm.baidu.com/hm.js?063de1909c153f613189bfb9bcac097e";
+		  var s = document.getElementsByTagName("script")[0]; 
+		  s.parentNode.insertBefore(hm, s);
+		})();
+	</script>
+
+  </head>
+
+  <body>
+    <div id="app">
+      <div
+        class="flex flex-col items-center w-full justify-center"
+      >
+        <div class="text-xl my-4">Data Sender Mode</div>
+        <div class="w-1/2 mb-4">
+          <input
+            class="block w-full text-sm text-gray-900 border border-gray-300 cursor-pointer bg-gray-50 focus:outline-none"
+            id="file_input"
+            type="file"
+          />
+        </div>
+        <button
+          v-if="!is_transferring"
+          v-on:click="start_transfer"
+          class="mb-4 p-1 border-2 border-gray-500"
+        >
+          Start Transfer
+        </button>
+        <button
+          v-else
+          v-on:click="stop_transfer"
+          class="mb-4 p-1 border-2 border-gray-500"
+        >
+          Stop Transfer
+        </button>
+        <div id="qrcode" class="mb-4"></div>
+        <div v-if="is_transferring" class="text-sm mb-2">
+          {{user_message}}
+        </div>
+        <div v-if="is_transferring" class="text-sm mb-2">
+          Loop: {{loop_count + 1}} | Chunk: {{current_chunk + 1}} / {{total_chunks}}
+        </div>
+        <div v-if="is_transferring && file_hash" class="text-xs text-gray-500">
+          File Hash: {{file_hash}}
+        </div>
+        <div v-if="!is_transferring" class="text-sm text-gray-500">
+          {{user_message}}
+        </div>
+      </div>
+    </div>
+    <script src="https://unpkg.com/vue@3/dist/vue.global.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/pako/2.0.3/pako.min.js"></script>
+    <script>
+      const { createApp, ref, onMounted } = Vue;
+
+      createApp({
+        setup() {
+          const user_message = ref("Choose file to get started");
+          const is_transferring = ref(false);
+          const chunk_size = 500;
+          const current_chunk = ref(0);
+          const loop_count = ref(0);
+          const total_chunks = ref(0);
+          const file_hash = ref("");
+          let qrcode_object = "";
+
+          // CRC32 implementation
+          const makeCRCTable = () => {
+            let c, table = [];
+            for (let n = 0; n < 256; n++) {
+              c = n;
+              for (let k = 0; k < 8; k++) {
+                c = ((c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1));
+              }
+              table[n] = c;
+            }
+            return table;
+          };
+
+          let crc_table = null;
+          const crc32 = (data) => {
+            if (!crc_table) crc_table = makeCRCTable();
+            let crc = 0xFFFFFFFF;
+            for (let i = 0; i < data.length; i++) {
+              crc = (crc >>> 8) ^ crc_table[(crc ^ data[i]) & 0xFF];
+            }
+            return (crc ^ 0xFFFFFFFF) >>> 0;
+          };
+
+          const computeFileHash = (dataArray) => {
+            return crc32(dataArray).toString(16).padStart(8, '0');
+          };
+
+          const computeChunkChecksum = (chunk) => {
+            return crc32(chunk).toString(16).padStart(8, '0');
+          };
+
+          // v2 encoding: direct Uint8Array → Base64 (no Latin1→UTF8 expansion)
+          const encode_data_v2 = (index, input_bytes) => {
+            const checksum = computeChunkChecksum(input_bytes);
+            let binary_string = "";
+            for (let i = 0; i < input_bytes.length; i++) {
+              binary_string += String.fromCharCode(input_bytes[i]);
+            }
+            const encoded_data = btoa(binary_string);
+            return `v2:${index}:${checksum},${encoded_data}`;
+          };
+
+          const stop_transfer = () => {
+            is_transferring.value = false;
+            user_message.value = "Choose file to get started";
+            current_chunk.value = 0;
+            loop_count.value = 0;
+            total_chunks.value = 0;
+            file_hash.value = "";
+          };
+
+          const start_transfer = async () => {
+            let file_input = document.getElementById("file_input");
+            if (!file_input.files[0]) {
+              user_message.value = "Please select a file first";
+              return;
+            }
+
+            is_transferring.value = true;
+            loop_count.value = 0;
+            current_chunk.value = 0;
+
+            let file = file_input.files[0];
+            let original_array = new Uint8Array(await file.arrayBuffer());
+            let data_array = pako.gzip(original_array, { level: 9 });
+            total_chunks.value = Math.ceil(data_array.length / chunk_size);
+
+            // Compute file hash from original (uncompressed) data
+            file_hash.value = computeFileHash(original_array);
+
+            // v2 metadata with hash and size
+            let file_metadata = {
+              v: 2,
+              name: file.name,
+              chunks: total_chunks.value,
+              hash: file_hash.value,
+              size: original_array.length
+            };
+
+            // Pre-encode all chunks for efficient looping
+            let encoded_chunks = [];
+            for (let i = 0; i < total_chunks.value; i++) {
+              let start = i * chunk_size;
+              let chunk = data_array.subarray(start, start + chunk_size);
+              encoded_chunks.push(encode_data_v2(i, chunk));
+            }
+
+            user_message.value = "Starting transfer...";
+
+            // Loop until manually stopped
+            while (is_transferring.value) {
+              // Show metadata frame at start of each loop
+              qrcode_object.clear();
+              qrcode_object.makeCode(JSON.stringify(file_metadata));
+              user_message.value = `Loop ${loop_count.value + 1}: Sending metadata...`;
+              await new Promise(r => setTimeout(r, 200));
+
+              if (!is_transferring.value) break;
+
+              // Send all chunks
+              for (let i = 0; i < total_chunks.value; i++) {
+                if (!is_transferring.value) break;
+
+                qrcode_object.clear();
+                qrcode_object.makeCode(encoded_chunks[i]);
+                current_chunk.value = i;
+                user_message.value = `Loop ${loop_count.value + 1}: Chunk ${i + 1}/${total_chunks.value}`;
+                await new Promise(r => setTimeout(r, 50));
+              }
+
+              if (is_transferring.value) {
+                loop_count.value++;
+              }
+            }
+
+            stop_transfer();
+          };
+
+          onMounted(() => {
+            console.log("Application Initialized ...");
+            let lowest_size =
+              Math.min(window.innerWidth, window.innerHeight) / 1.5;
+            qrcode_object = new QRCode("qrcode", {
+              text: "Choose file to get started",
+              width: lowest_size,
+              height: lowest_size,
+              typeNumber: 40,
+              colorDark: "#000000",
+              colorLight: "#ffffff",
+              correctLevel: QRCode.CorrectLevel.M,
+            });
+          });
+
+          return {
+            user_message,
+            start_transfer,
+            stop_transfer,
+            is_transferring,
+            current_chunk,
+            loop_count,
+            total_chunks,
+            file_hash,
+          };
+        },
+      }).mount("#app");
+    </script>
+  </body>
+</html>
